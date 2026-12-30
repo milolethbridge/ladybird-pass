@@ -518,11 +518,14 @@
     proto.textContent = group.proto.toUpperCase();
     originRow.appendChild(proto);
 
-    const link = document.createElement("a");
+    const originLinkable = /^https?:\/\//i.test(group.origin || "");
+    const link = document.createElement(originLinkable ? "a" : "span");
     link.className = "origin-link";
-    link.href = group.origin;
-    link.target = "_blank";
-    link.rel = "noopener noreferrer";
+    if (originLinkable) {
+      link.href = group.origin;
+      link.target = "_blank";
+      link.rel = "noopener noreferrer";
+    }
     link.textContent = group.origin;
     link.appendChild(makeSvgIcon("external", 12));
     originRow.appendChild(link);

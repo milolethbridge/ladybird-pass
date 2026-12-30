@@ -2,6 +2,7 @@ dist/
 *.xpi
 *.exe
 *.dat
+!host/public_suffix_list.dat
 *.dat.bak
 *.csv
 __pycache__/

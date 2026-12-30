@@ -7,6 +7,7 @@ $ErrorActionPreference = "Stop"
 
 $RepoRoot = Split-Path -Parent $PSScriptRoot
 $HostSrc = Join-Path $RepoRoot "host\LadybirdPassHost.cs"
+$HostPsl = Join-Path $RepoRoot "host\public_suffix_list.dat"
 $ExtDir = Join-Path $RepoRoot "extension"
 $InstallDir = Join-Path $env:LOCALAPPDATA "LadybirdPass"
 $NativeHostDir = Join-Path $env:APPDATA "Ladybird\NativeMessagingHosts"
@@ -26,7 +27,7 @@ Copy-Item $HostSrc (Join-Path $InstallDir "LadybirdPassHost.cs") -Force
 
 $psiC = New-Object System.Diagnostics.ProcessStartInfo
 $psiC.FileName = $csc
-$psiC.Arguments = "/nologo /target:winexe /platform:x64 /optimize+ /out:`"$HostExe`" /r:System.Security.dll /r:System.Web.Extensions.dll /r:System.Core.dll `"$HostSrc`""
+$psiC.Arguments = "/nologo /target:winexe /platform:x64 /optimize+ /out:`"$HostExe`" /r:System.Security.dll /r:System.Web.Extensions.dll /r:System.Core.dll /resource:`"$HostPsl`",LadybirdPassHost.PublicSuffixList.dat `"$HostSrc`""
 $psiC.UseShellExecute = $false
 $psiC.RedirectStandardOutput = $true
 $psiC.RedirectStandardError = $true
@@ -72,7 +73,15 @@ $extManifest = Get-Content (Join-Path $ExtDir "manifest.json") -Raw | ConvertFro
 $xpiPath = Join-Path $InstallDir "LadybirdPass-$($extManifest.version).xpi"
 if (Test-Path $xpiPath) { Remove-Item $xpiPath -Force }
 Add-Type -AssemblyName System.IO.Compression.FileSystem
-[System.IO.Compression.ZipFile]::CreateFromDirectory($ExtDir, $xpiPath)
+$zip = [System.IO.Compression.ZipFile]::Open($xpiPath, 'Create')
+try {
+    Get-ChildItem -Path $ExtDir -Recurse -File | ForEach-Object {
+        $rel = $_.FullName.Substring($ExtDir.Length + 1).Replace('\', '/')
+        [System.IO.Compression.ZipFileExtensions]::CreateEntryFromFile($zip, $_.FullName, $rel) | Out-Null
+    }
+} finally {
+    $zip.Dispose()
+}
 Write-Host "Packaged extension: $xpiPath"
 
 Write-Host ""

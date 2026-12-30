@@ -130,6 +130,34 @@
     });
   }
 
+  // Sender checks: vault/popup pages (no sender.tab) get the privileged actions;
+  // content scripts (sender.tab present, running in web pages) only get the
+  // narrow set of messages the page-facing code actually needs.
+  const PAGE_ONLY_TYPES = {
+    ping: true,
+    getSettings: true,
+    saveSettings: true,
+    listAll: true,
+    deleteCredential: true,
+    updateCredential: true,
+    exportCsv: true,
+    importCsv: true,
+    removeNeverSave: true
+  };
+
+  function isExtensionPageSender(sender) {
+    if (!sender) return false;
+    try {
+      const base = api.runtime.getURL("");
+      if (typeof sender.url === "string" && sender.url && base) {
+        return sender.url.indexOf(base) === 0;
+      }
+      if (typeof sender.url === "string" && sender.url) return false;
+    } catch (_) {}
+    // Engines that do not supply sender.url: only pages without a tab count
+    return !sender.tab;
+  }
+
   function originFromUrl(url) {
     try {
       const u = new URL(url);
@@ -142,12 +170,10 @@
 
   function regDomainFromHost(host) {
     if (!host) return "";
-    const parts = host.toLowerCase().split(".");
-    if (parts.length <= 2) return host.toLowerCase();
-    const last2 = parts.slice(-2).join(".");
-    const twoPart = new Set(["co.uk", "org.uk", "ac.uk", "gov.uk", "com.au", "co.nz", "co.jp", "com.br"]);
-    if (twoPart.has(last2) && parts.length >= 3) return parts.slice(-3).join(".");
-    return last2;
+    try {
+      if (typeof __lbRegistrableDomain === "function") return __lbRegistrableDomain(host);
+    } catch (_) {}
+    return "";
   }
 
   function cleanExpired() {
@@ -190,7 +216,7 @@
       const rem = rememberedUserByTab.get(tabId);
       try {
         const curReg = regDomainFromHost(new URL(url).hostname);
-        if (rem && rem.expiresAt > Date.now() && (rem.origin === origin || rem.regDomain === curReg)) {
+        if (rem && rem.expiresAt > Date.now() && (rem.origin === origin || (rem.regDomain && rem.regDomain === curReg))) {
           username = rem.username;
         }
       } catch (_) {}
@@ -251,6 +277,16 @@
   async function handleMessage(msg, sender) {
     if (!msg || typeof msg !== "object") return { ok: false, error: "Bad message" };
     const tabId = sender && sender.tab ? sender.tab.id : null;
+    const fromContentScript = !!(sender && sender.tab);
+    const fromExtensionPage = isExtensionPageSender(sender);
+    const senderUrl = sender && typeof sender.url === "string" ? sender.url : "";
+    // Content scripts may only ask about the frame they actually run in:
+    // prefer the browser-supplied sender.url over any URL in the message.
+    const contentUrl = senderUrl || (fromContentScript && sender.tab && sender.tab.url) || "";
+
+    if (PAGE_ONLY_TYPES[msg.type] && !fromExtensionPage) {
+      return { ok: false, error: "Not permitted from a content script" };
+    }
 
     switch (msg.type) {
       case "ping":
@@ -263,14 +299,16 @@
         return { ok: true, settings: await saveSettings(msg.settings || {}) };
 
       case "getForUrl": {
-        const res = await callNative({ action: "getForUrl", url: msg.url || "" });
+        const url = fromContentScript ? (contentUrl || msg.url || "") : (msg.url || "");
+        const res = await callNative({ action: "getForUrl", url });
         return { ...res, settings: cachedSettings };
       }
 
       case "rememberUsername": {
-        if (tabId != null && msg.username && msg.url) {
+        const url = fromContentScript ? (contentUrl || msg.url || "") : (msg.url || "");
+        if (tabId != null && msg.username && url) {
           try {
-            const u = new URL(msg.url);
+            const u = new URL(url);
             rememberedUserByTab.set(tabId, {
               origin: u.origin.toLowerCase(),
               regDomain: regDomainFromHost(u.hostname),
@@ -282,8 +320,10 @@
         return { ok: true };
       }
 
-      case "credentialSubmitted":
-        return await handleCredentialCandidate(tabId, msg);
+      case "credentialSubmitted": {
+        const eff = fromContentScript && contentUrl ? { ...msg, url: contentUrl } : msg;
+        return await handleCredentialCandidate(tabId, eff);
+      }
 
       case "getPendingPrompt": {
         cleanExpired();
@@ -300,10 +340,19 @@
 
       case "saveCredential": {
         if (tabId != null) pendingPromptsByTab.delete(tabId);
+        const saveUrl = msg.url || msg.origin || "";
+        const saveOrigin = msg.origin || "";
+        if (fromContentScript) {
+          const parsedOrigin = originFromUrl(saveUrl);
+          if (!parsedOrigin) return { ok: false, error: "Invalid URL" };
+          if (saveOrigin && saveOrigin.toLowerCase() !== parsedOrigin) {
+            return { ok: false, error: "Origin mismatch" };
+          }
+        }
         return await callNative({
           action: "save",
-          url: msg.url || msg.origin,
-          origin: msg.origin || "",
+          url: saveUrl,
+          origin: saveOrigin,
           name: msg.name || "",
           username: msg.username || "",
           password: msg.password || "",

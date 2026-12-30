@@ -39,19 +39,80 @@ namespace LadybirdPassHost
         }
     }
 
+    internal static class PublicSuffixList
+    {
+        private static readonly object Sync = new object();
+        private static HashSet<string> _exact;
+        private static HashSet<string> _wild;
+        private static HashSet<string> _exc;
+
+        private static void EnsureLoaded()
+        {
+            if (_exact != null) return;
+            lock (Sync)
+            {
+                if (_exact != null) return;
+                var exact = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+                var wild = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+                var exc = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+                using (Stream s = typeof(PublicSuffixList).Assembly.GetManifestResourceStream("LadybirdPassHost.PublicSuffixList.dat"))
+                {
+                    if (s != null)
+                    {
+                        using (var r = new StreamReader(s, Encoding.UTF8))
+                        {
+                            string line;
+                            while ((line = r.ReadLine()) != null)
+                            {
+                                line = line.Trim();
+                                if (line.Length == 0 || line.StartsWith("//")) continue;
+                                if (line[0] == '!') exc.Add(line.Substring(1));
+                                else if (line.StartsWith("*.", StringComparison.Ordinal)) wild.Add(line.Substring(2));
+                                else exact.Add(line);
+                            }
+                        }
+                    }
+                }
+                _exc = exc;
+                _wild = wild;
+                _exact = exact;
+            }
+        }
+
+        // Returns the eTLD+1 ("registrable domain") of a host, or "" when the host is itself a public suffix
+        // or an IP / localhost. Uses the Mozilla Public Suffix List (ICANN + private sections, punycode).
+        public static string GetRegistrableDomain(string host)
+        {
+            if (string.IsNullOrEmpty(host)) return "";
+            string h = host.ToLowerInvariant().Trim().TrimEnd('.');
+            System.Net.IPAddress ip;
+            if (h == "localhost" || System.Net.IPAddress.TryParse(h, out ip)) return h;
+            string[] labels = h.Split('.');
+            int n = labels.Length;
+            if (n <= 1) return h;
+            EnsureLoaded();
+            for (int i = 0; i < n; i++)
+            {
+                if (_exc.Contains(string.Join(".", labels, i, n - i)))
+                {
+                    int exLen = n - i - 1;
+                    return string.Join(".", labels, n - exLen - 1, exLen + 1);
+                }
+            }
+            int suffixLen = 1; // default rule: the last label is a public suffix
+            for (int i = 0; i < n; i++)
+            {
+                int len = n - i;
+                if (_exact.Contains(string.Join(".", labels, i, len)) && len > suffixLen) suffixLen = len;
+                if (len >= 2 && _wild.Contains(string.Join(".", labels, i + 1, len - 1)) && len > suffixLen) suffixLen = len;
+            }
+            if (suffixLen >= n) return "";
+            return string.Join(".", labels, n - suffixLen - 1, suffixLen + 1);
+        }
+    }
+
     internal static class DomainHelper
     {
-        private static readonly HashSet<string> TwoPartTlds = new HashSet<string>(StringComparer.OrdinalIgnoreCase)
-        {
-            "co.uk", "org.uk", "ac.uk", "gov.uk", "me.uk", "net.uk", "nhs.uk", "plc.uk", "ltd.uk",
-            "com.au", "net.au", "org.au", "edu.au", "gov.au",
-            "co.nz", "org.nz", "net.nz", "govt.nz",
-            "co.jp", "ne.jp", "or.jp", "go.jp", "ac.jp",
-            "com.br", "org.br", "net.br", "gov.br",
-            "com.cn", "net.cn", "org.cn", "gov.cn",
-            "com.hk", "com.sg", "com.tw", "com.mx", "com.tr", "com.pl", "co.za", "co.in", "co.kr", "co.il", "co.id"
-        };
-
         public static bool TryParseUrl(string rawUrl, out string origin, out string host)
         {
             origin = "";
@@ -67,7 +128,7 @@ namespace LadybirdPassHost
             if (!Uri.TryCreate(s, UriKind.Absolute, out uri)) return false;
             if (uri.Scheme != "http" && uri.Scheme != "https") return false;
             if (string.IsNullOrEmpty(uri.Host)) return false;
-            host = uri.Host.ToLowerInvariant();
+            host = uri.IdnHost.ToLowerInvariant();
             bool defaultPort = (uri.Scheme == "http" && uri.Port == 80) || (uri.Scheme == "https" && uri.Port == 443) || uri.Port <= 0;
             origin = defaultPort
                 ? (uri.Scheme.ToLowerInvariant() + "://" + host)
@@ -85,19 +146,7 @@ namespace LadybirdPassHost
 
         public static string GetRegistrableDomain(string host)
         {
-            if (string.IsNullOrEmpty(host)) return "";
-            string h = host.ToLowerInvariant().Trim().TrimEnd('.');
-            // IPv4 / IPv6 / localhost
-            System.Net.IPAddress ip;
-            if (h == "localhost" || System.Net.IPAddress.TryParse(h, out ip)) return h;
-            string[] parts = h.Split('.');
-            if (parts.Length <= 2) return h;
-            string lastTwo = parts[parts.Length - 2] + "." + parts[parts.Length - 1];
-            if (TwoPartTlds.Contains(lastTwo) && parts.Length >= 3)
-            {
-                return parts[parts.Length - 3] + "." + lastTwo;
-            }
-            return lastTwo;
+            return PublicSuffixList.GetRegistrableDomain(host);
         }
 
         public static int MatchScore(string pageOrigin, string pageHost, string pageReg, Credential cred)
@@ -115,10 +164,9 @@ namespace LadybirdPassHost
             if (cHost == pageHost) return 85;
             if (NormalizeHost(cHost) == NormalizeHost(pageHost)) return 75;
             string cReg = GetRegistrableDomain(cHost);
-            if (!string.IsNullOrEmpty(pageReg) && cReg == pageReg)
+            if (!string.IsNullOrEmpty(pageReg) && !string.IsNullOrEmpty(cReg) && cReg == pageReg)
             {
-                // Don't cross-match bare localhost or IP
-                if (pageReg.Contains(".")) return 50;
+                return 50;
             }
             return 0;
         }
@@ -462,6 +510,7 @@ namespace LadybirdPassHost
 
     internal static class Program
     {
+        private const string HostVersion = "1.2.0";
         private static readonly JavaScriptSerializer Json = CreateSerializer();
 
         private static JavaScriptSerializer CreateSerializer()
@@ -562,6 +611,20 @@ namespace LadybirdPassHost
                     {
                         Console.Error.WriteLine("FAIL: Tamper detection failed!");
                         return 4;
+                    }
+                    // Public Suffix List checks (embedded resource must be present)
+                    if (DomainHelper.GetRegistrableDomain("a.b.example.co.uk") != "example.co.uk"
+                        || DomainHelper.GetRegistrableDomain("victim.github.io") != "victim.github.io"
+                        || DomainHelper.GetRegistrableDomain("evil.github.io") != "evil.github.io"
+                        || DomainHelper.GetRegistrableDomain("github.io") != ""
+                        || DomainHelper.GetRegistrableDomain("x.vercel.app") != "x.vercel.app"
+                        || DomainHelper.MatchScore("https://evil.github.io", "evil.github.io", "evil.github.io",
+                            new Credential { origin = "https://victim.github.io", host = "victim.github.io" }) != 0
+                        || DomainHelper.MatchScore("https://login.example.com", "login.example.com", "example.com",
+                            new Credential { origin = "https://example.com", host = "example.com" }) != 50)
+                    {
+                        Console.Error.WriteLine("FAIL: Public Suffix List checks failed (missing PSL resource?)");
+                        return 5;
                     }
                     Console.WriteLine("SELF-TEST PASS (DPAPI + AES-256-CBC + HMAC-SHA256 verified)");
                     return 0;
@@ -716,7 +779,7 @@ namespace LadybirdPassHost
                 return new Dictionary<string, object>
                 {
                     { "ok", true },
-                    { "version", "1.0.0" },
+                    { "version", HostVersion },
                     { "encryption", "Windows DPAPI (CurrentUser) + AES-256-CBC + HMAC-SHA256" },
                     { "count", v.credentials.Count },
                     { "neverSaveCount", v.neverSave.Count }

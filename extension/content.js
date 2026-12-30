@@ -224,6 +224,7 @@
   }
 
   async function tryAutoFillSingle() {
+    if (window.top !== window) return;
     if (!cachedSettings.autoFillSingle) return;
     const exact = cachedMatches.filter((m) => m.exactOrigin);
     if (exact.length !== 1) return;
@@ -780,21 +781,20 @@
       if (pRes && pRes.ok && pRes.prompt) {
         showPromptBubble(pRes.prompt);
       }
+      await refreshMatches(true);
+      tryAutoFillSingle();
     }
-
-    await refreshMatches(true);
-    tryAutoFillSingle();
 
     // Watch for SPA-mounted login forms
     let timer = null;
     const obs = new MutationObserver(() => {
       if (timer) return;
       timer = setTimeout(async () => {
-        timer = null;
-        if (location.href !== lastFetchUrl) {
-          await refreshMatches(true);
-        }
-        tryAutoFillSingle();
+      timer = null;
+      if (window.top === window && location.href !== lastFetchUrl) {
+        await refreshMatches(true);
+      }
+      tryAutoFillSingle();
       }, 350);
     });
     if (document.body) {

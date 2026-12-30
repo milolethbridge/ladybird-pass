@@ -1,7 +1,7 @@
 {
   "manifest_version": 2,
   "name": "Ladybird Pass",
-  "version": "1.1.0",
+  "version": "1.2.0",
   "description": "Chrome-style password manager for Ladybird backed by Windows DPAPI encryption.",
   "browser_specific_settings": {
     "gecko": {
@@ -23,7 +23,7 @@
     "<all_urls>"
   ],
   "background": {
-    "scripts": ["background.js"],
+    "scripts": ["psl.js", "background.js"],
     "persistent": true
   },
   "browser_action": {
